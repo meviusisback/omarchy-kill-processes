@@ -3,6 +3,7 @@ import QtQuick.Controls
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // Process Pulse: grouped processes in the Omarchy bar.
@@ -20,10 +21,10 @@ Panel {
   implicitWidth: Math.max(barBox.implicitWidth, 1)
   implicitHeight: Math.max(barBox.implicitHeight, 1)
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color dim: Color.muted
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
-  readonly property color accent: Color.accent
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color dim: Commons.Color.muted
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
+  readonly property color accent: Commons.Color.accent
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
   // ---------------------------------------------------------------- settings
