@@ -603,6 +603,30 @@ def test_missing_binding_refuses_whole_batch():
     check("no partial kill", spy.calls == [], spy.calls)
 
 
+def test_comm_cannot_inject_options():
+    print("== kill: an ident value cannot change sig or add pids ==")
+    me = os.getuid()
+    evil = "--sig=kill --pid=56"
+    write_kill_state({"55": [evil, 1111, me]})
+    spy = SignalSpy()
+    phase = {"grace": False}
+
+    def pinned(dfd):
+        return None if phase["grace"] else (evil, 1111, me, "S")
+
+    with swapped(killmod.signal, "pidfd_send_signal", spy), \
+            swapped(killmod, "open_process_handle", fake_open_handle), \
+            swapped(killmod, "live_identity_fd", pinned), \
+            swapped(killmod, "live_identity", lambda pid: None), \
+            swapped(killmod.time, "sleep", lambda t: phase.update(grace=True)):
+        _, out = run_main(["--sig", "term", "--pid", "55",
+                           "--ident", "55", evil, "1111", str(me)])
+    check("confirmation signal unchanged", out.get("sig") == "term", out)
+    check("no injected pid", sorted(out.get("term", [])) == [55], out)
+    check("TERM only, no escalation",
+          spy.calls == [(-1055, killmod.signal.SIGTERM)], spy.calls)
+
+
 # ------------------------------------------------- audit regression tests
 def test_cpu_uses_measured_span():
     print("== snapshot: cpu uses the MEASURED span, not the configured interval ==")
@@ -825,7 +849,7 @@ def main():
         test_bound_identity_beats_state, test_unbound_pid_refused,
         test_bad_identity_refused, test_comm_with_spaces_bound,
         test_mixed_binding_refuses_whole_batch,
-        test_missing_binding_refuses_whole_batch,
+        test_missing_binding_refuses_whole_batch, test_comm_cannot_inject_options,
         test_pid_takeover_after_handle, test_survivor_gets_sigkill,
         test_reaped_then_reused_is_reported, test_force_kill_single_signal,
         test_cpu_uses_measured_span,

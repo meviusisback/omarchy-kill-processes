@@ -49,7 +49,8 @@ runaway announces itself instead of waiting to be found.
   - other users' processes are refused (`not-yours`), so no `sudo`, ever;
   - `TERM` first, **2 s of grace**, then `SIGKILL` on survivors — a process
     that ignores TERM still dies (`killed: [pid]`);
-  - zombies, PID 0/1/2 and PIDs never seen in a snapshot are refused.
+  - zombies, PID 0/1/2 and PIDs with no identity bound at confirmation
+    (`identity-unbound`) are refused.
 - **Panel** — header with trouble count + totals (processes, groups, CPU, RAM,
   load); filter chips (**All / Trouble / CPU / RAM**); search box (`/` from the
   keyboard) with live filtering over names, PIDs and command lines; per-group

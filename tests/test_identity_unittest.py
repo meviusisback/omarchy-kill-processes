@@ -49,6 +49,9 @@ class IdentityGuards(unittest.TestCase):
     def test_missing_binding_refuses_whole_batch(self):
         self.run_plain("test_missing_binding_refuses_whole_batch")
 
+    def test_comm_cannot_inject_options(self):
+        self.run_plain("test_comm_cannot_inject_options")
+
     def test_hard_kill_revalidates(self):
         self.run_plain("test_hard_kill_revalidates")
 

@@ -302,6 +302,11 @@ def main(argv=None):
     i = 0
     while i < len(argv):
         arg = argv[i]
+        # An --ident tuple is four opaque values. A process comm can itself
+        # look like --sig=... or --pid=...; never re-scan those values.
+        if arg in ("--ident", "-i"):
+            i += 1 + min(4, len(argv) - i - 1)
+            continue
         if arg in ("--sig", "-s") and i + 1 < len(argv):
             sig = argv[i + 1].lower()
             i += 2
