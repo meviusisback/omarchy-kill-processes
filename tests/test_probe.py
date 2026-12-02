@@ -5,11 +5,15 @@ Run:  python3 tests/test_probe.py
 Exits non-zero on failure.
 """
 
+import errno
+import io
 import json
 import os
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
+from contextlib import redirect_stdout
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -19,6 +23,58 @@ import probe as probemod  # noqa: E402
 
 PASS = 0
 FAIL = 0
+
+
+@contextmanager
+def swapped(obj, name, value):
+    original = getattr(obj, name)
+    setattr(obj, name, value)
+    try:
+        yield
+    finally:
+        setattr(obj, name, original)
+
+
+class SignalSpy:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, pidfd, signum, *args):
+        self.calls.append((pidfd, signum))
+
+
+def fake_handle(pid):
+    # Negative descriptors: a stray close() is harmless, while the spy still
+    # proves that the pidfd, not the numeric PID, reaches the signal API.
+    return killmod.ProcessHandle(pid, -1000 - pid, -2000 - pid)
+
+
+def fake_open_handle(pid, snapshot, my_uid):
+    expected = snapshot.get(str(pid))
+    comm = str(expected[0]) if expected else "p"
+    start = expected[1] if expected else pid
+    ident, reason = killmod.check_pid(
+        pid, snapshot, my_uid,
+        reader=lambda _pid: (comm, start, my_uid, "S"))
+    if ident is None:
+        return None, reason
+    return fake_handle(pid), None
+
+
+def write_kill_state(ids):
+    with_state_tmp()
+    path = killmod.state_file()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as fh:
+        json.dump({"version": 1, "ts": time.time(), "ids": ids}, fh)
+    return path
+
+
+def run_main(argv):
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = killmod.main(argv)
+    return rc, json.loads(buf.getvalue().strip().splitlines()[-1])
 
 
 def check(name, cond, extra=""):
@@ -294,110 +350,126 @@ def test_check_pid():
         killmod.live_identity = orig
 
 
-def test_send_and_main():
-    print("== kill: send + main flow ==")
-    calls = []
-    orig_run, orig_isfile = killmod.subprocess.run, killmod.os.path.isfile
-    killmod.os.path.isfile = lambda p: True
-
-    class FakeResult:
-        returncode = 0
-
-    def fake_run(argv, **kw):
-        calls.append(argv)
-        assert kw.get("shell") is not True
-        return FakeResult()
-
-    killmod.subprocess.run = fake_run
-
-    tmp = with_state_tmp()
-    state_path = killmod.state_file()
-    os.makedirs(os.path.dirname(state_path), exist_ok=True)
+def test_open_process_handle():
+    print("== kill: handle binds identity through two pinned reads ==")
     me = os.getuid()
-    orig_live2 = killmod.live_identity
-    orig_sleep2 = killmod.time.sleep
-    # alive while validating, dead once the grace period has elapsed
-    phase2 = {"grace_done": False}
-    killmod.live_identity = lambda pid: None if phase2["grace_done"] else ("sleep", 1111, me, "S")
-    killmod.time.sleep = lambda t: phase2.update(grace_done=True)
-    with open(state_path, "w") as fh:
-        json.dump({"version": 1, "ts": time.time(), "ids": {"55": ["sleep", 1111, me]}}, fh)
+    snap = {"55": ["p", 1111, me]}
+    ident = ("p", 1111, me, "S")
+    reads = [ident, ident]
+    with swapped(killmod.os, "open", lambda path, *a: -3000), \
+            swapped(killmod.os, "pidfd_open", lambda pid: -4000), \
+            swapped(killmod, "live_identity_fd", lambda dfd: reads.pop(0)):
+        h, reason = killmod.open_process_handle(55, snap, me)
+    check("handle carries pidfd and dirfd",
+          h is not None and h.pidfd == -4000 and h.dfd == -3000, reason)
+    check("both identity reads consumed", reads == [], reads)
+    if h:
+        h.close()
 
-    import io
-    from contextlib import redirect_stdout
-    buf = io.StringIO()
-    try:
-        with redirect_stdout(buf):
-            rc = killmod.main(["--sig", "term", "--pid", "55"])
-        out = json.loads(buf.getvalue().strip().splitlines()[-1])
+    reads = [ident, ("p", 2222, me, "S")]
+    with swapped(killmod.os, "open", lambda path, *a: -3000), \
+            swapped(killmod.os, "pidfd_open", lambda pid: -4000), \
+            swapped(killmod, "live_identity_fd", lambda dfd: reads.pop(0)):
+        h2, reason2 = killmod.open_process_handle(55, snap, me)
+    check("changed identity before pinning refused",
+          h2 is None and reason2 == "recycled-pid", reason2)
+
+    # Both reads normalise to the snapshot comm, but the raw identity drifted.
+    reads = [ident, (" p ", 1111, me, "S")]
+    with swapped(killmod.os, "open", lambda path, *a: -3000), \
+            swapped(killmod.os, "pidfd_open", lambda pid: -4000), \
+            swapped(killmod, "live_identity_fd", lambda dfd: reads.pop(0)):
+        h3, reason3 = killmod.open_process_handle(55, snap, me)
+    check("raw identity drift on second read refused",
+          h3 is None and reason3 == "changed", reason3)
+
+    pinned_opens = []
+
+    def counted_pidfd(pid):
+        pinned_opens.append(pid)
+        return -4000
+
+    with swapped(killmod.os, "open", lambda path, *a: -3000), \
+            swapped(killmod.os, "pidfd_open", counted_pidfd), \
+            swapped(killmod, "live_identity_fd", lambda dfd: None):
+        h4, reason4 = killmod.open_process_handle(55, snap, me)
+    check("failed first pinned read refuses before pidfd",
+          h4 is None and reason4 == "gone" and pinned_opens == [], (reason4, pinned_opens))
+
+    def no_pidfd(pid):
+        raise OSError(errno.ENOSYS, "no pidfd")
+
+    with swapped(killmod.os, "open", lambda path, *a: -3000), \
+            swapped(killmod.os, "pidfd_open", no_pidfd), \
+            swapped(killmod, "live_identity_fd", lambda dfd: ident):
+        h5, reason5 = killmod.open_process_handle(55, snap, me)
+    check("pidfd syscall failure refuses closed",
+          h5 is None and reason5 == "pidfd-unavailable", reason5)
+
+    class NoPidfdOS:
+        O_RDONLY = os.O_RDONLY
+        O_DIRECTORY = os.O_DIRECTORY
+        O_CLOEXEC = os.O_CLOEXEC
+        open = staticmethod(lambda path, *a: -3000)
+        close = staticmethod(lambda fd: None)
+
+    with swapped(killmod, "os", NoPidfdOS), \
+            swapped(killmod, "live_identity_fd", lambda dfd: ident):
+        h6, reason6 = killmod.open_process_handle(55, snap, me)
+    check("missing os.pidfd_open refuses closed",
+          h6 is None and reason6 == "pidfd-unavailable", reason6)
+
+
+def test_send_and_main():
+    print("== kill: main signals through the pidfd ==")
+    me = os.getuid()
+    write_kill_state({"55": ["p", 1111, me]})
+    spy = SignalSpy()
+    handles, fds = [], []
+
+    def open_h(pid, snapshot, uid):
+        h, reason = fake_open_handle(pid, snapshot, uid)
+        if h:
+            handles.append(h)
+            fds.append(h.pidfd)
+        return h, reason
+
+    with swapped(killmod.signal, "pidfd_send_signal", spy), \
+            swapped(killmod, "open_process_handle", open_h), \
+            swapped(killmod, "live_identity_fd", lambda dfd: None), \
+            swapped(killmod.time, "sleep", lambda t: None):
+        rc, out = run_main(["--sig", "term", "--pid", "55"])
         check("main rc 0", rc == 0, rc)
         check("payload ok", out.get("ok") is True, out)
         check("term accepted", out.get("term") == [55], out)
-        check("argv is a list (no shell)", calls and isinstance(calls[0], list), calls[:1])
-        check("kill binary absolute", calls and calls[0][0] == killmod.KILL_BIN, calls[:1])
-        check("signal arg", calls and calls[0][1] == "-TERM", calls[:1])
         check("grace reported", out.get("grace") == killmod.GRACE_S, out.get("grace"))
+        _, refused_out = run_main(["--sig", "kill", "--pid", "999"])
+        check("refusal reported",
+              refused_out.get("refused", {}).get("999") == "not-in-snapshot", refused_out)
+        _, bad_out = run_main(["--sig", "HUG", "--pid", "55"])
+        check("unknown signal rejected", bad_out.get("error") == "unknown-signal", bad_out)
 
-        # refusal path: pid not in snapshot
-        buf2 = io.StringIO()
-        with redirect_stdout(buf2):
-            rc = killmod.main(["--sig", "kill", "--pid", "999"])
-        out2 = json.loads(buf2.getvalue().strip().splitlines()[-1])
-        check("refusal reported", out2.get("refused", {}).get("999") == "not-in-snapshot", out2)
-
-        # bad signal name
-        buf3 = io.StringIO()
-        with redirect_stdout(buf3):
-            rc = killmod.main(["--sig", "HUG", "--pid", "55"])
-        out3 = json.loads(buf3.getvalue().strip().splitlines()[-1])
-        check("unknown signal rejected", out3.get("error") == "unknown-signal", out3)
-    finally:
-        killmod.subprocess.run, killmod.os.path.isfile = orig_run, orig_isfile
-        killmod.live_identity = orig_live2
-        killmod.time.sleep = orig_sleep2
+    check("TERM went to the pinned pidfd",
+          spy.calls == [(fds[0], killmod.signal.SIGTERM)], spy.calls)
+    check("no numeric PID reached the signal API", not hasattr(killmod, "subprocess"),
+          hasattr(killmod, "subprocess"))
+    check("handles closed", all(h.pidfd is None and h.dfd is None for h in handles), handles)
 
 
 def test_still_running_zombie():
     print("== kill: zombie is not a survivor (main-level) ==")
-    # ensure main() treats a zombie as dead: patched live_identity -> Z
-    calls = []
-    orig_run, orig_isfile, orig_live = killmod.subprocess.run, killmod.os.path.isfile, killmod.live_identity
-    killmod.os.path.isfile = lambda p: True
-
-    class FakeResult:
-        returncode = 0
-    killmod.subprocess.run = lambda argv, **kw: (calls.append(argv), FakeResult())[1]
-
-    with_state_tmp()
-    os.makedirs(os.path.dirname(killmod.state_file()), exist_ok=True)
-    me2 = os.getuid()
-    with open(killmod.state_file(), "w") as fh:
-        json.dump({"version": 1, "ts": time.time(), "ids": {"77": ["x", 1, me2]}}, fh)
-
-    states = {"phase": 0}
-    def fake_live(pid):
-        # first call (validation): alive S; after grace: Z (dead-unreaped)
-        return ("x", 1, me2, "S") if states["phase"] == 0 else ("x", 1, me2, "Z")
-    orig_sleep = killmod.time.sleep
-    def fake_sleep(t):
-        states["phase"] = 1
-    killmod.time.sleep = fake_sleep
-    killmod.live_identity = fake_live
-    import io
-    from contextlib import redirect_stdout
-    buf = io.StringIO()
-    try:
-        with redirect_stdout(buf):
-            rc = killmod.main(["--sig", "term", "--pid", "77"])
-        out = json.loads(buf.getvalue().strip().splitlines[-1] if False else buf.getvalue().strip().splitlines()[-1])
-        check("zombie not force-killed", out.get("killed") == [], out)
-        check("counted as term", out.get("term") == [77], out)
-        # exactly one signal sent (TERM only)
-        check("only TERM sent", len(calls) == 1, calls)
-    finally:
-        killmod.subprocess.run, killmod.os.path.isfile = orig_run, orig_isfile
-        killmod.live_identity = orig_live
-        killmod.time.sleep = orig_sleep
+    me = os.getuid()
+    write_kill_state({"77": ["p", 1, me]})
+    spy = SignalSpy()
+    with swapped(killmod.signal, "pidfd_send_signal", spy), \
+            swapped(killmod, "open_process_handle", fake_open_handle), \
+            swapped(killmod, "live_identity_fd", lambda dfd: ("p", 1, me, "Z")), \
+            swapped(killmod.time, "sleep", lambda t: None):
+        _, out = run_main(["--sig", "term", "--pid", "77"])
+    check("zombie not force-killed", out.get("killed") == [], out)
+    check("counted as term", out.get("term") == [77], out)
+    check("only TERM sent", len(spy.calls) == 1, spy.calls)
+    check("zombie not misreported as recycled", out.get("refused") == {}, out)
 
 
 # ------------------------------------------------- audit regression tests
@@ -463,94 +535,131 @@ def test_check_pid_audit_edges():
 
 def test_hard_kill_revalidates():
     print("== kill: the SIGKILL step re-validates identity ==")
-    calls = []
-    orig_run, orig_isfile, orig_live = (killmod.subprocess.run,
-                                        killmod.os.path.isfile,
-                                        killmod.live_identity)
-    killmod.os.path.isfile = lambda p: True
-
-    class FakeResult:
-        returncode = 0
-    killmod.subprocess.run = lambda argv, **kw: (calls.append(argv), FakeResult())[1]
-
-    with_state_tmp()
-    os.makedirs(os.path.dirname(killmod.state_file()), exist_ok=True)
     me = os.getuid()
-    with open(killmod.state_file(), "w") as fh:
-        json.dump({"version": 1, "ts": time.time(), "ids": {"88": ["app", 5, me]}}, fh)
+    write_kill_state({"88": ["app", 5, me]})
+    spy = SignalSpy()
+    phase = {"grace": False}
+
+    def pinned_identity(dfd):
+        return ("app", 5, me, "S") if not phase["grace"] else ("app", 99, me, "S")
+
+    with swapped(killmod.signal, "pidfd_send_signal", spy), \
+            swapped(killmod, "open_process_handle", fake_open_handle), \
+            swapped(killmod, "live_identity_fd", pinned_identity), \
+            swapped(killmod.time, "sleep", lambda t: phase.update(grace=True)):
+        _, out = run_main(["--sig", "term", "--pid", "88"])
+    check("recycled survivor refused at hard step",
+          out.get("refused", {}).get("88") == "recycled-pid", out)
+    check("no SIGKILL sent to the impostor", len(spy.calls) == 1, spy.calls)
+    check("not listed as killed", out.get("killed") == [], out)
+
+
+def test_pid_takeover_after_handle():
+    print("== kill: a numeric-PID takeover cannot redirect the signal ==")
+    me = os.getuid()
+    write_kill_state({"66": ["victim", 7, me]})
+    spy = SignalSpy()
+    handles, fds = [], []
+
+    def open_h(pid, snapshot, uid):
+        h, reason = fake_open_handle(pid, snapshot, uid)
+        if h:
+            handles.append(h)
+            fds.append(h.pidfd)
+        return h, reason
 
     phase = {"grace": False}
 
-    def fake_live(pid):
-        # alive at validation; after the grace the PID holds a NEW process
-        return ("app", 5, me, "S") if not phase["grace"] else ("app", 99, me, "S")
+    def pinned_identity(dfd):
+        return ("victim", 7, me, "S") if not phase["grace"] else ("impostor", 99, me, "S")
 
-    orig_sleep = killmod.time.sleep
-    killmod.time.sleep = lambda t: phase.update(grace=True)
-    killmod.live_identity = fake_live
-    import io
-    from contextlib import redirect_stdout
-    buf = io.StringIO()
-    try:
-        with redirect_stdout(buf):
-            killmod.main(["--sig", "term", "--pid", "88"])
-        out = json.loads(buf.getvalue().strip().splitlines()[-1])
-        check("recycled survivor refused at hard step",
-              out.get("refused", {}).get("88") == "recycled-pid", out)
-        check("no SIGKILL sent to the impostor", len(calls) == 1, calls)
-        check("not listed as killed", out.get("killed") == [], out)
-    finally:
-        killmod.subprocess.run, killmod.os.path.isfile = orig_run, orig_isfile
-        killmod.live_identity = orig_live
-        killmod.time.sleep = orig_sleep
+    with swapped(killmod.signal, "pidfd_send_signal", spy), \
+            swapped(killmod, "open_process_handle", open_h), \
+            swapped(killmod, "live_identity_fd", pinned_identity), \
+            swapped(killmod.time, "sleep", lambda t: phase.update(grace=True)):
+        _, out = run_main(["--sig", "term", "--pid", "66"])
+    check("signal stayed on the original pidfd",
+          spy.calls == [(fds[0], killmod.signal.SIGTERM)], spy.calls)
+    check("takeover refused, not signalled",
+          out.get("refused", {}).get("66") == "recycled-pid", out)
+    check("no hard signal after takeover", out.get("killed") == [], out)
+    check("handles closed", all(h.pidfd is None and h.dfd is None for h in handles), handles)
+
+
+def test_survivor_gets_sigkill():
+    print("== kill: a live survivor gets the hard signal ==")
+    me = os.getuid()
+    write_kill_state({"99": ["p", 5, me]})
+    spy = SignalSpy()
+    handles, fds = [], []
+
+    def open_h(pid, snapshot, uid):
+        h, reason = fake_open_handle(pid, snapshot, uid)
+        if h:
+            handles.append(h)
+            fds.append(h.pidfd)
+        return h, reason
+
+    with swapped(killmod.signal, "pidfd_send_signal", spy), \
+            swapped(killmod, "open_process_handle", open_h), \
+            swapped(killmod, "live_identity_fd", lambda dfd: ("p", 5, me, "S")), \
+            swapped(killmod.time, "sleep", lambda t: None):
+        _, out = run_main(["--sig", "term", "--pid", "99"])
+    check("TERM then KILL on the same pidfd",
+          spy.calls == [(fds[0], killmod.signal.SIGTERM),
+                        (fds[0], killmod.signal.SIGKILL)], spy.calls)
+    check("survivor reported as killed", out.get("killed") == [99], out)
+    check("term list empty after force kill", out.get("term") == [], out)
+    check("no refusals", out.get("refused") == {}, out)
+
+
+def test_force_kill_single_signal():
+    print("== kill: --sig kill is one signal, no grace ==")
+    me = os.getuid()
+    write_kill_state({"77": ["p", 5, me]})
+    spy = SignalSpy()
+    handles, fds = [], []
+
+    def open_h(pid, snapshot, uid):
+        h, reason = fake_open_handle(pid, snapshot, uid)
+        if h:
+            handles.append(h)
+            fds.append(h.pidfd)
+        return h, reason
+
+    def no_sleep(t):
+        raise AssertionError("grace must be skipped for --sig kill")
+
+    with swapped(killmod.signal, "pidfd_send_signal", spy), \
+            swapped(killmod, "open_process_handle", open_h), \
+            swapped(killmod.time, "sleep", no_sleep):
+        _, out = run_main(["--sig", "kill", "--pid", "77"])
+    check("one SIGKILL on the pidfd",
+          spy.calls == [(fds[0], killmod.signal.SIGKILL)], spy.calls)
+    check("force-kill reported as term", out.get("term") == [77] and out.get("killed") == [], out)
+    check("no grace or hard field", out.get("grace") == 0 and out.get("hard") is None, out)
+    check("handles closed", all(h.pidfd is None and h.dfd is None for h in handles), handles)
 
 
 def test_over_cap_pids_reported():
     print("== kill: pids past MAX_PIDS are reported, not silently dropped ==")
-    calls = []
-    orig_run, orig_isfile, orig_live = (killmod.subprocess.run,
-                                        killmod.os.path.isfile,
-                                        killmod.live_identity)
-    orig_sleep = killmod.time.sleep
-    killmod.os.path.isfile = lambda p: True
-
-    class FakeResult:
-        returncode = 0
-    killmod.subprocess.run = lambda argv, **kw: (calls.append(argv), FakeResult())[1]
-
-    with_state_tmp()
-    os.makedirs(os.path.dirname(killmod.state_file()), exist_ok=True)
     me = os.getuid()
     n = killmod.MAX_PIDS + 2
     ids = {str(1000 + i): ["p", i, me] for i in range(n)}
-    with open(killmod.state_file(), "w") as fh:
-        json.dump({"version": 1, "ts": time.time(), "ids": ids}, fh)
-
-    phase = {"grace": False}
-
-    def fake_live(pid):
-        return None if phase["grace"] else ("p", pid - 1000, me, "S")
-
-    killmod.time.sleep = lambda t: phase.update(grace=True)
-    killmod.live_identity = fake_live
+    write_kill_state(ids)
+    spy = SignalSpy()
     argv = ["--sig", "term"]
     for i in range(n):
         argv += ["--pid", str(1000 + i)]
-    import io
-    from contextlib import redirect_stdout
-    buf = io.StringIO()
-    try:
-        with redirect_stdout(buf):
-            killmod.main(argv)
-        out = json.loads(buf.getvalue().strip().splitlines()[-1])
-        over = [k for k, v in out.get("refused", {}).items() if v == "over-cap"]
-        check("two pids reported over-cap", len(over) == 2, sorted(over))
-        check("first MAX_PIDS still signalled", len(out.get("term", [])) == killmod.MAX_PIDS,
-              len(out.get("term", [])))
-    finally:
-        killmod.subprocess.run, killmod.os.path.isfile = orig_run, orig_isfile
-        killmod.live_identity = orig_live
-        killmod.time.sleep = orig_sleep
+    with swapped(killmod.signal, "pidfd_send_signal", spy), \
+            swapped(killmod, "open_process_handle", fake_open_handle), \
+            swapped(killmod, "live_identity_fd", lambda dfd: None), \
+            swapped(killmod.time, "sleep", lambda t: None):
+        _, out = run_main(argv)
+    over = [k for k, v in out.get("refused", {}).items() if v == "over-cap"]
+    check("two pids reported over-cap", len(over) == 2, sorted(over))
+    check("first MAX_PIDS still signalled", len(out.get("term", [])) == killmod.MAX_PIDS,
+          len(out.get("term", [])))
 
 
 def main():
@@ -558,8 +667,11 @@ def main():
         test_app_key, test_names, test_parse_stat,
         test_snapshot_grouping, test_snapshot_cpu_and_runaway,
         test_snapshot_zombie_and_kernel, test_snapshot_swarm_only_apps,
-        test_snapshot_caps, test_check_pid, test_send_and_main,
-        test_still_running_zombie, test_cpu_uses_measured_span,
+        test_snapshot_caps, test_check_pid, test_open_process_handle,
+        test_send_and_main, test_still_running_zombie,
+        test_pid_takeover_after_handle, test_survivor_gets_sigkill,
+        test_force_kill_single_signal,
+        test_cpu_uses_measured_span,
         test_load_state_hardening, test_check_pid_audit_edges,
         test_hard_kill_revalidates, test_over_cap_pids_reported,
     ]

@@ -3,26 +3,29 @@
 
 Reads the PIDs from argv (never from a shell), validates every one of them
 against the identity snapshot the panel took earlier (command name, start
-time, owner) and only then sends a signal. A recycled PID is refused, so
-clicking Kill on "firefox" can never hit whatever now owns that number.
+time, owner) and pins that exact process with a pidfd before signalling it.
+A recycled PID is refused, so clicking Kill on "firefox" can never hit
+whatever now owns that number.
 
 Sequence: SIGTERM, two seconds of grace, then SIGKILL on whatever survived.
+A pidfd cannot be retargeted: even if the numeric PID is reused later, the
+signal still goes to (or fails safely for) the process that was verified.
 
 Usage:
   kill.py --sig term  --pid 1234 --pid 1235 ...
   kill.py --sig kill  --pid 1234
 """
 
+import errno
 import json
 import math
 import os
-import subprocess
+import signal
 import sys
 import time
 
 STATE_VERSION = 1
 STATE_MAX_AGE_S = 120.0
-KILL_BIN = "/usr/bin/kill"
 MAX_PIDS = 128
 GRACE_S = 2.0
 
@@ -58,13 +61,8 @@ def load_state(path):
     return data
 
 
-def live_identity(pid):
-    """(comm, starttime, uid, state) straight from /proc right now."""
-    try:
-        with open("/proc/%d/stat" % pid, "rb") as handle:
-            text = handle.read(4096).decode("utf-8", "replace")
-    except OSError:
-        return None
+def parse_identity(text, status_text):
+    """(comm, startticks, uid, state) from one /proc stat line."""
     left = text.find("(")
     right = text.rfind(")")
     if left < 0 or right < left:
@@ -74,30 +72,63 @@ def live_identity(pid):
     if len(fields) < 20:
         return None
     uid = -1
+    if status_text:
+        for line in status_text.split("\n"):
+            if line.startswith("Uid:"):
+                parts = line.split()
+                if len(parts) < 2:
+                    return None
+                try:
+                    uid = int(parts[1])
+                except ValueError:
+                    return None
+                break
     try:
-        with open("/proc/%d/status" % pid, "rb") as handle:
-            for line in handle.read(4096).decode("utf-8", "replace").split("\n"):
-                if line.startswith("Uid:"):
-                    uid = int(line.split()[1])
-                    break
-    except (OSError, ValueError, IndexError):
-        pass
-    # Re-read the stat line: comm/startticks and uid must come from one
-    # consistent view, or a pid recycled between the reads mixes identities.
-    try:
-        again = open("/proc/%d/stat" % pid, "rb").read(4096).decode("utf-8", "replace")
-    except OSError:
-        return None
-    l2, r2 = again.find("("), again.rfind(")")
-    if l2 < 0 or r2 < l2 or again[l2 + 1:r2] != comm:
-        return None
-    f2 = again[r2 + 1:].split()
-    if len(f2) < 20 or f2[0] != fields[0]:
-        return None
-    try:
-        return comm, int(f2[19]), uid, f2[0]
+        return comm, int(fields[19]), uid, fields[0]
     except (ValueError, IndexError):
         return None
+
+
+def read_text(path):
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(4096).decode("utf-8", "replace")
+    except OSError:
+        return None
+
+
+def live_identity(pid):
+    """(comm, startticks, uid, state) straight from /proc right now.
+
+    The stat line is read twice: comm/startticks and uid must come from one
+    consistent view, or a pid recycled between the reads mixes identities.
+    """
+    text = read_text("/proc/%d/stat" % pid)
+    if text is None:
+        return None
+    first = parse_identity(text, read_text("/proc/%d/status" % pid))
+    if first is None:
+        return None
+    again = read_text("/proc/%d/stat" % pid)
+    if again is None:
+        return None
+    second = parse_identity(again, None)
+    if second is None or second[0] != first[0] or second[3] != first[3]:
+        return None
+    return first[0], second[1], first[2], first[3]
+
+
+def live_identity_fd(dfd):
+    """Identity of the process behind a pinned /proc directory descriptor.
+
+    Going through /proc/self/fd keeps the read bound to the process that was
+    present when the descriptor was opened, even if its numeric PID is later
+    recycled.
+    """
+    text = read_text("/proc/self/fd/%d/stat" % dfd)
+    if text is None:
+        return None
+    return parse_identity(text, read_text("/proc/self/fd/%d/status" % dfd))
 
 
 def norm_comm(text):
@@ -106,7 +137,7 @@ def norm_comm(text):
     return " ".join("".join(ch for ch in text if ch.isprintable()).split())
 
 
-def check_pid(pid, snapshot, my_uid):
+def check_pid(pid, snapshot, my_uid, reader=None):
     """Refuse anything that is not the process the panel showed."""
     if pid <= 2:
         return None, "reserved"
@@ -117,7 +148,9 @@ def check_pid(pid, snapshot, my_uid):
     if expected is None:
         return None, "not-in-snapshot"
 
-    now = live_identity(pid)
+    if reader is None:
+        reader = live_identity
+    now = reader(pid)
     if now is None:
         return None, "gone"
     comm, startticks, uid, state = now
@@ -144,18 +177,87 @@ def check_pid(pid, snapshot, my_uid):
     return (comm, startticks, uid, state), None
 
 
-def send(pid, name):
-    """One signal, argv only, no shell. False when the process is gone."""
-    if not os.path.isfile(KILL_BIN):
+class ProcessHandle:
+    """An identity-bound process: a pidfd for delivery, a dirfd for checks."""
+
+    __slots__ = ("pid", "pidfd", "dfd")
+
+    def __init__(self, pid, pidfd, dfd):
+        self.pid = pid
+        self.pidfd = pidfd
+        self.dfd = dfd
+
+    def close(self):
+        for name in ("pidfd", "dfd"):
+            fd = getattr(self, name)
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                setattr(self, name, None)
+
+
+def open_process_handle(pid, snapshot, my_uid):
+    """Verify, pin and re-verify; return a handle whose signals cannot retarget.
+
+    The second identity read MUST go through the same dirfd after pidfd_open:
+    if the PID had already been recycled when the pidfd was opened, the old
+    dirfd names a dead process and the read fails or shows a different one.
+    """
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        return None, "pidfd-unavailable"
+    try:
+        dfd = os.open("/proc/%d" % pid, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return None, "gone"
+    pidfd = None
+    try:
+        def pinned(_pid):
+            return live_identity_fd(dfd)
+
+        first, reason = check_pid(pid, snapshot, my_uid, reader=pinned)
+        if first is None:
+            return None, reason
+        try:
+            pidfd = os.pidfd_open(pid)
+        except OSError as exc:
+            if exc.errno in (errno.ENOSYS, errno.EPERM, errno.EINVAL):
+                return None, "pidfd-unavailable"
+            return None, "gone"
+        second, reason = check_pid(pid, snapshot, my_uid, reader=pinned)
+        if second is None:
+            return None, reason
+        # Identity fields must stay identical; state is checked separately by
+        # check_pid (a zombie is already refused, a harmless R -> S passes).
+        if second[:3] != first[:3]:
+            return None, "changed"
+        handle = ProcessHandle(pid, pidfd, dfd)
+        pidfd, dfd = None, None  # ownership moved into the handle
+        return handle, None
+    finally:
+        if pidfd is not None:
+            try:
+                os.close(pidfd)
+            except OSError:
+                pass
+        if dfd is not None:
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
+
+
+def send(handle, name):
+    """One signal to the pinned process, argv/kernel-handle only, no shell."""
+    signum = getattr(signal, "SIG" + str(name), None)
+    if signum is None:
         return False
     try:
-        result = subprocess.run([KILL_BIN, "-" + name, str(pid)],
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL,
-                                timeout=5, check=False)
-    except (OSError, subprocess.SubprocessError):
+        signal.pidfd_send_signal(handle.pidfd, signum)
+    except OSError:
         return False
-    return result.returncode == 0
+    return True
 
 
 def main(argv=None):
@@ -205,43 +307,62 @@ def main(argv=None):
         except ValueError:
             refused[str(raw)[:16]] = "not-a-pid"
             continue
-        ident, reason = check_pid(pid, state["ids"], my_uid)
-        if ident is None:
+        handle, reason = open_process_handle(pid, state["ids"], my_uid)
+        if handle is None:
             refused[str(pid)] = reason
         else:
-            accepted.append(pid)
+            accepted.append(handle)
 
     soft, hard = SIGNALS[sig]["soft"], SIGNALS[sig]["hard"]
     grace = GRACE_S if hard != soft else 0
-    signaled = [pid for pid in accepted if send(pid, soft)]
-    refused.update({str(pid): "signal-failed" for pid in accepted if pid not in signaled})
+    signaled = []
+    for handle in accepted:
+        if send(handle, soft):
+            signaled.append(handle)
+        else:
+            refused[str(handle.pid)] = "signal-failed"
+            handle.close()
 
     killed = []
     if hard != soft and signaled:
         time.sleep(GRACE_S)
 
-        def survivors_of(pid):
-            """Alive AND still the process we validated: dead is dead (a
-            zombie is an unreaped corpse), and a recycled pid is refused."""
-            ident, why = check_pid(pid, state["ids"], my_uid)
+        def survivor_of(handle):
+            """Alive AND still the verified process: dead is dead, and a
+            zombie is an unreaped corpse, never a survivor."""
+            ident, why = check_pid(
+                handle.pid, state["ids"], my_uid,
+                reader=lambda _pid, h=handle: live_identity_fd(h.dfd))
             if ident is not None:
-                return "alive" if ident[3] != "Z" else "dead"
+                return "alive"
             return "dead" if why in ("gone", "zombie") else "changed"
 
         survivors, lost = [], {}
-        for pid in signaled:
-            verdict = survivors_of(pid)
+        for handle in signaled:
+            verdict = survivor_of(handle)
             if verdict == "alive":
-                survivors.append(pid)
+                survivors.append(handle)
             elif verdict == "changed":
-                lost[str(pid)] = "recycled-pid"
-        killed = [pid for pid in survivors if send(pid, hard)]
+                lost[str(handle.pid)] = "recycled-pid"
+            if verdict != "alive":
+                handle.close()
         refused.update(lost)
-        signaled = [pid for pid in signaled if pid not in survivors]
+        survivor_pids = {handle.pid for handle in survivors}
+        for handle in survivors:
+            if send(handle, hard):
+                killed.append(handle.pid)
+            else:
+                refused[str(handle.pid)] = "signal-failed"
+            handle.close()
+        term = sorted({handle.pid for handle in signaled} - survivor_pids)
+    else:
+        term = sorted(handle.pid for handle in signaled)
+        for handle in signaled:
+            handle.close()
 
     payload = {
         "ok": True, "sig": sig, "soft": soft, "hard": hard if hard != soft else None,
-        "term": sorted(signaled), "killed": sorted(killed), "refused": refused,
+        "term": term, "killed": sorted(killed), "refused": refused,
         "grace": grace,
     }
     sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
