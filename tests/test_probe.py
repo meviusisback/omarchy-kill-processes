@@ -606,25 +606,29 @@ def test_missing_binding_refuses_whole_batch():
 def test_comm_cannot_inject_options():
     print("== kill: an ident value cannot change sig or add pids ==")
     me = os.getuid()
-    evil = "--sig=kill --pid=56"
-    write_kill_state({"55": [evil, 1111, me]})
     spy = SignalSpy()
     phase = {"grace": False}
+    for evil in ("--sig=kill --pid=56", "--ident", "-i"):
+        write_kill_state({"55": [evil, 1111, me]})
+        spy.calls = []
+        phase["grace"] = False
 
-    def pinned(dfd):
-        return None if phase["grace"] else (evil, 1111, me, "S")
+        def pinned(dfd, name=evil):
+            return None if phase["grace"] else (name, 1111, me, "S")
 
-    with swapped(killmod.signal, "pidfd_send_signal", spy), \
-            swapped(killmod, "open_process_handle", fake_open_handle), \
-            swapped(killmod, "live_identity_fd", pinned), \
-            swapped(killmod, "live_identity", lambda pid: None), \
-            swapped(killmod.time, "sleep", lambda t: phase.update(grace=True)):
-        _, out = run_main(["--sig", "term", "--pid", "55",
-                           "--ident", "55", evil, "1111", str(me)])
-    check("confirmation signal unchanged", out.get("sig") == "term", out)
-    check("no injected pid", sorted(out.get("term", [])) == [55], out)
-    check("TERM only, no escalation",
-          spy.calls == [(-1055, killmod.signal.SIGTERM)], spy.calls)
+        with swapped(killmod.signal, "pidfd_send_signal", spy), \
+                swapped(killmod, "open_process_handle", fake_open_handle), \
+                swapped(killmod, "live_identity_fd", pinned), \
+                swapped(killmod, "live_identity", lambda pid: None), \
+                swapped(killmod.time, "sleep", lambda t: phase.update(grace=True)):
+            _, out = run_main(["--sig", "term", "--pid", "55",
+                               "--ident", "55", evil, "1111", str(me)])
+        check("confirmation signal unchanged with comm %r" % evil,
+              out.get("sig") == "term", out)
+        check("no injected pid with comm %r" % evil,
+              sorted(out.get("term", [])) == [55], out)
+        check("TERM only with comm %r" % evil,
+              spy.calls == [(-1055, killmod.signal.SIGTERM)], spy.calls)
 
 
 # ------------------------------------------------- audit regression tests
