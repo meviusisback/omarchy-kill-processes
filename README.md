@@ -36,17 +36,21 @@ runaway announces itself instead of waiting to be found.
     own when its parent exits;
   - `SWARM` — an application spawning a suspicious number of helpers.
 - **Kill that cannot go wrong**:
-  - every PID is re-validated against the last snapshot (command + start time
-    + owner), then pinned with a Linux pidfd before **any** signal; the
-    `SIGKILL` escalation re-checks the same pinned process — a recycled PID is
-    refused (`recycled-pid`);
+  - the confirmation binds the row you saw: command + start time + owner from
+    that snapshot, not whatever a later refresh puts in `state.json`;
+  - `kill.py` re-validates that bound identity, then pins the process with a
+    Linux pidfd before **any** signal; the `SIGKILL` escalation re-checks the
+    same pinned process — a recycled PID is refused (`recycled-pid`);
+  - a missing or malformed binding refuses the whole batch (`identity-unbound`
+    / `bad-identity`) instead of signalling a bare PID number;
   - a pidfd cannot be retargeted: if the numeric PID is reused after checking,
     the signal still goes only to the process that was verified. Without the
     pidfd APIs the kill is refused (`pidfd-unavailable`), never sent by number;
   - other users' processes are refused (`not-yours`), so no `sudo`, ever;
   - `TERM` first, **2 s of grace**, then `SIGKILL` on survivors — a process
     that ignores TERM still dies (`killed: [pid]`);
-  - zombies, PID 0/1/2 and PIDs never seen in a snapshot are refused.
+  - zombies, PID 0/1/2 and PIDs with no identity bound at confirmation
+    (`identity-unbound`) are refused.
 - **Panel** — header with trouble count + totals (processes, groups, CPU, RAM,
   load); filter chips (**All / Trouble / CPU / RAM**); search box (`/` from the
   keyboard) with live filtering over names, PIDs and command lines; per-group
@@ -82,8 +86,10 @@ process with `TERM` / `KILL` (confirmed, then toasted).
 
 The widget also exposes a Quickshell IPC target with `open`, `close`,
 `toggle`, `refresh`, `search` and `kill`. It can only reach what the panel
-could reach — the kill path re-validates every PID against the snapshot and
-your own UID before signalling — it just skips the confirmation dialog.
+could reach — the kill path uses the identity of a currently displayed group
+and your own UID before signalling — it just skips the confirmation dialog.
+A PID outside the 60 displayed groups has no bound identity and is refused
+(`kill-no-identity-pid-<pid>`) by design; this is fail-closed.
 
 ## Requirements
 
@@ -111,8 +117,8 @@ Bar widget settings:
 | File | Role |
 | --- | --- |
 | `Panel.qml` | bar widget + panel (Quickshell) |
-| `probe.py` | reads `/proc` once per tick and diffs against the previous tick → groups, CPU deltas, trouble flags (JSON) |
-| `kill.py` | validates PIDs against the snapshot, pins each one with a pidfd, sends TERM→KILL through that handle |
+| `probe.py` | reads `/proc` once per tick and diffs against the previous tick → groups, CPU deltas, trouble flags and a per-group PID→identity map (JSON) |
+| `kill.py` | validates the identity bound at confirmation, pins each one with a pidfd, sends TERM→KILL through that handle |
 | `tests/test_probe.py` | fixture unit tests, no `/proc`, no network |
 
 Both helpers cap their output (60 groups, 12 processes per group, bounded
@@ -125,15 +131,17 @@ Threat model, in short: Process Pulse runs unsandboxed inside `omarchy-shell`
 as your user, like every Omarchy plugin. **Same-user trust** — anything running
 as you could already send signals itself; IPC can only reach what the panel
 could reach. **Names are claims, PIDs are facts** — a row's label can lie (any
-process can rename itself), but the signalled process is checked against kernel
-start time and owner and pinned with a pidfd, so a decoy can only get itself
-killed, never somebody else's process. The identity tuple is still probabilistic
-(start time has jiffy granularity and a process can rename itself between the
-snapshot and the check); the pidfd closes the reuse window after verification,
-not an initial identity collision. **State file** — `~/.local/state/omarchy-killprocs/` is created
-`0700` and written atomically; both helpers refuse stale (> 2 min), malformed
-or future-dated snapshots before acting on them. **No network, no shell, no
-secrets.**
+process can rename itself), but the signalled process is checked against the
+command, kernel start time and owner captured when you confirmed, then pinned
+with a pidfd, so a decoy can only get itself killed, never somebody else's
+process. The identity tuple is still probabilistic (start time has jiffy
+granularity and a process can rename itself between the snapshot and the
+check); the pidfd closes the reuse window after verification, not an initial
+identity collision. **State file** — `~/.local/state/omarchy-killprocs/` is created
+`0700` and written atomically; a fresh file is a probe-health gate for the
+kill helper and stale (> 2 min), malformed or future-dated files are refused,
+but it is never the identity authority for a confirmation. **No network, no
+shell, no secrets.**
 
 Run the tests (hermetic — stdlib, no compositor, no network):
 

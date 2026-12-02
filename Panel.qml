@@ -10,8 +10,8 @@ import qs.Ui
 // Bar: bug glyph, red count when something is in trouble.
 // Panel: app groups with live CPU/RAM, trouble badges, search,
 // one-press TERM/KILL per group or per process.
-// Safety: kill.py re-validates every PID against the last snapshot
-// (command, start time, owner) before signalling.
+// Safety: the confirmation binds the displayed identity (command, start
+// time, owner) and kill.py re-validates it through a pidfd before signalling.
 Panel {
   id: root
   moduleName: "meviusisback.kill-procs"
@@ -171,17 +171,38 @@ Panel {
   }
 
   // --------------------------------------------------------------------- kill
+  function identityFor(g, pid) {
+    var ids = (g && g.identities) || null
+    return ids && ids[String(pid)] ? ids[String(pid)] : null
+  }
+  function bindIds(g, pids) {
+    var out = []
+    for (var i = 0; i < pids.length; i++) out.push(identityFor(g, pids[i]))
+    return out
+  }
+  function groupForPid(pid) {
+    // IPC can only reach what is actually on screen: mode/search filtering
+    // and the 60-group cap are both already applied in visibleGroups.
+    for (var i = 0; i < root.visibleGroups.length; i++) {
+      if (identityFor(root.visibleGroups[i], pid)) return root.visibleGroups[i]
+    }
+    return null
+  }
+
   function askKillGroup(g) {
     if (root.busy || root.confirm !== null || !g) return
-    root.confirm = { label: g.label, pids: g.pids, n: g.pids.length, sig: "term" }
+    root.confirm = { label: g.label, pids: g.pids, idents: bindIds(g, g.pids),
+      n: g.pids.length, sig: "term" }
   }
   function askKillProc(g, p) {
     if (root.busy || root.confirm !== null || !g || !p) return
-    root.confirm = { label: g.label + " · PID " + p.pid, pids: [p.pid], n: 1, sig: "term" }
+    root.confirm = { label: g.label + " · PID " + p.pid, pids: [p.pid],
+      idents: bindIds(g, [p.pid]), n: 1, sig: "term" }
   }
   function askForceGroup(g) {
     if (root.busy || root.confirm !== null || !g) return
-    root.confirm = { label: g.label, pids: g.pids, n: g.pids.length, sig: "kill" }
+    root.confirm = { label: g.label, pids: g.pids, idents: bindIds(g, g.pids),
+      n: g.pids.length, sig: "kill" }
   }
 
   function runConfirm() {
@@ -190,9 +211,20 @@ Panel {
     if (!c || root.busy) return
     var args = ["/usr/bin/python3", scriptPath("kill.py"), "--sig", c.sig]
     var pids = (c.pids || []).slice(0, 100)
+    var idents = c.idents || []
     for (var i = 0; i < pids.length; i++) {
-      args.push("--pid")
-      args.push(String(pids[i]))
+      var id = idents[i]
+      if (!id || id.length < 3) {
+        root.toast = "kill: identity-unbound PID " + String(pids[i])
+        toastTimer.restart()
+        return
+      }
+    }
+    for (var i = 0; i < pids.length; i++) {
+      var bound = idents[i]
+      args.push("--pid", String(pids[i]))
+      args.push("--ident", String(pids[i]), String(bound[0]),
+        String(bound[1]), String(bound[2]))
     }
     root.busy = true
     killProc.command = args
@@ -259,8 +291,11 @@ Panel {
       return String(root.visibleGroups.length)
     }
     function kill(pid: int, sig: string): string {
+      var g = root.groupForPid(pid)
+      if (!g) return "kill-no-identity-pid-" + pid
       var s = (sig === "kill") ? "kill" : "term"
-      root.confirm = { label: "PID " + pid, pids: [pid], n: 1, sig: s }
+      root.confirm = { label: "PID " + pid, pids: [pid],
+        idents: bindIds(g, [pid]), n: 1, sig: s }
       root.runConfirm()
       return "kill-" + s + "-pid-" + pid
     }
@@ -772,7 +807,8 @@ Panel {
                           opacity: root.busy ? 0.4 : 1
                           anchors.verticalCenter: parent.verticalCenter
                           onClicked: {
-                            root.confirm = { label: row.g.label + " · PID " + p.pid, pids: [p.pid], n: 1, sig: "kill" }
+                            root.confirm = { label: row.g.label + " · PID " + p.pid,
+                              pids: [p.pid], idents: bindIds(row.g, [p.pid]), n: 1, sig: "kill" }
                           }
                         }
                       }

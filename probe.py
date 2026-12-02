@@ -9,12 +9,14 @@ Reads /proc once per tick and diffs against the previous tick and emits one JSON
   * problem detection: zombies, blocked (D state) and runaway (a process
     pinned to a core for many consecutive samples = probable busy loop),
   * the full PID list of every group, so the panel can kill a whole
-    application tree with one action.
+    application tree with one action,
+  * a per-group PID -> identity map, so a confirmation binds to what the
+    panel actually showed.
 
 Only the standard library is used and nothing is executed from a shell.
 The state file lives under ~/.local/state/omarchy-killprocs/ and holds
-the previous tick plus per-PID identity (start time + uid) used by
-kill.py to refuse signalling a recycled PID.
+the previous tick plus per-PID identity (start time + uid) for CPU deltas;
+kill.py uses it only as a probe-health gate, never as the identity authority.
 
 Usage:
   probe.py snapshot [--interval S] [--runaway-samples N]
@@ -648,6 +650,10 @@ def snapshot(interval, runaway_samples):
             "label": label,
             "rootPid": root["pid"],
             "pids": group["pids"],
+            # The panel binds a confirmation to these identities, so a PID
+            # reused after the row was drawn cannot name a different process.
+            "identities": {str(pid): identities[str(pid)]
+                           for pid in group["pids"] if str(pid) in identities},
             "nproc": len(members),
             "cpu": round(group["cpu"], 1),
             "mem": round(group["rss"] / (1024.0 * 1024.0), 1),
