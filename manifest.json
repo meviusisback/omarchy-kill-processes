@@ -7,7 +7,7 @@
   "author": "meviusisback",
   "license": "MIT",
   "repository": "https://github.com/meviusisback/omarchy-kill-processes",
-  "description": "Process manager for the Omarchy bar: processes grouped by application with live CPU and RAM, automatic detection of processes in trouble (busy loops pinned to a core, blocked tasks, zombies, runaway spawn trees) and a one-press TERM/KILL for a whole group. Safe by design: every PID is bound to the identity shown when you confirmed (command, start time, owner), re-validated and pinned with a Linux pidfd before any signal, so PID reuse cannot retarget the kill; other users' processes are refused, and a TERM that is ignored escalates to SIGKILL after a grace period.",
+  "description": "Process manager for the Omarchy bar: group processes by app with live CPU/RAM, runaway detection and one-press TERM/KILL. Confirmation binds the displayed identity (command, start time, owner); kill.py re-validates it and pins the process with a Linux pidfd, so PID reuse cannot retarget a kill. Recycled or unbound targets are refused, other users' processes are skipped, and TERM escalates to SIGKILL after 2s.",
   "kinds": [
     "bar-widget"
   ],
