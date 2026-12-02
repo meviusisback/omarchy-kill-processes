@@ -43,10 +43,10 @@ class SignalSpy:
         self.calls.append((pidfd, signum))
 
 
-def fake_handle(pid):
+def fake_handle(pid, expected=None):
     # Negative descriptors: a stray close() is harmless, while the spy still
     # proves that the pidfd, not the numeric PID, reaches the signal API.
-    return killmod.ProcessHandle(pid, -1000 - pid, -2000 - pid)
+    return killmod.ProcessHandle(pid, -1000 - pid, -2000 - pid, expected)
 
 
 def fake_open_handle(pid, snapshot, my_uid):
@@ -58,7 +58,17 @@ def fake_open_handle(pid, snapshot, my_uid):
         reader=lambda _pid: (comm, start, my_uid, "S"))
     if ident is None:
         return None, reason
-    return fake_handle(pid), None
+    return fake_handle(pid, expected), None
+
+
+def ident_argv(ids, sig="term", pids=None):
+    """Build the argv the panel sends: one --ident tuple per --pid."""
+    argv = ["--sig", sig]
+    for pid in (pids if pids is not None else sorted(ids, key=int)):
+        entry = ids[str(pid)]
+        argv += ["--pid", str(pid), "--ident", str(pid),
+                 str(entry[0]), str(entry[1]), str(entry[2])]
+    return argv
 
 
 def write_kill_state(ids):
@@ -454,14 +464,14 @@ def test_send_and_main():
             swapped(killmod, "open_process_handle", open_h), \
             swapped(killmod, "live_identity_fd", lambda dfd: None), \
             swapped(killmod.time, "sleep", lambda t: None):
-        rc, out = run_main(["--sig", "term", "--pid", "55"])
+        rc, out = run_main(ident_argv({"55": ["p", 1111, me]}))
         check("main rc 0", rc == 0, rc)
         check("payload ok", out.get("ok") is True, out)
         check("term accepted", out.get("term") == [55], out)
         check("grace reported", out.get("grace") == killmod.GRACE_S, out.get("grace"))
         _, refused_out = run_main(["--sig", "kill", "--pid", "999"])
         check("refusal reported",
-              refused_out.get("refused", {}).get("999") == "not-in-snapshot", refused_out)
+              refused_out.get("refused", {}).get("999") == "identity-unbound", refused_out)
         _, bad_out = run_main(["--sig", "HUG", "--pid", "55"])
         check("unknown signal rejected", bad_out.get("error") == "unknown-signal", bad_out)
 
@@ -481,11 +491,86 @@ def test_still_running_zombie():
             swapped(killmod, "open_process_handle", fake_open_handle), \
             swapped(killmod, "live_identity_fd", lambda dfd: ("p", 1, me, "Z")), \
             swapped(killmod.time, "sleep", lambda t: None):
-        _, out = run_main(["--sig", "term", "--pid", "77"])
+        _, out = run_main(ident_argv({"77": ["p", 1, me]}))
     check("zombie not force-killed", out.get("killed") == [], out)
     check("counted as term", out.get("term") == [77], out)
     check("only TERM sent", len(spy.calls) == 1, spy.calls)
     check("zombie not misreported as recycled", out.get("refused") == {}, out)
+
+
+def test_bound_identity_beats_state():
+    print("== kill: the confirmation's identity beats a refreshed snapshot ==")
+    me = os.getuid()
+    write_kill_state({"55": ["new", 999, me]})
+    spy = SignalSpy()
+    phase = {"grace": False}
+
+    def pinned(dfd):
+        return None if phase["grace"] else ("old", 1111, me, "S")
+
+    with swapped(killmod.signal, "pidfd_send_signal", spy), \
+            swapped(killmod, "open_process_handle", fake_open_handle), \
+            swapped(killmod, "live_identity_fd", pinned), \
+            swapped(killmod, "live_identity", lambda pid: None), \
+            swapped(killmod.time, "sleep", lambda t: phase.update(grace=True)):
+        _, out = run_main(["--sig", "term", "--pid", "55",
+                           "--ident", "55", "old", "1111", str(me)])
+    check("bound identity accepted", out.get("term") == [55], out)
+    check("no refusal", out.get("refused") == {}, out)
+    check("TERM went to the pinned pidfd",
+          spy.calls == [(-1055, killmod.signal.SIGTERM)], spy.calls)
+
+
+def test_unbound_pid_refused():
+    print("== kill: a PID without a bound identity is refused ==")
+    me = os.getuid()
+    write_kill_state({"55": ["p", 1111, me]})
+    spy = SignalSpy()
+    with swapped(killmod.signal, "pidfd_send_signal", spy), \
+            swapped(killmod, "open_process_handle", fake_open_handle):
+        _, out = run_main(["--sig", "term", "--pid", "55"])
+    check("unbound pid refused", out.get("refused", {}).get("55") == "identity-unbound", out)
+    check("no signal without identity", spy.calls == [], spy.calls)
+
+
+def test_bad_identity_refused():
+    print("== kill: malformed or truncated identities are refused ==")
+    me = os.getuid()
+    write_kill_state({"55": ["p", 1111, me]})
+    spy = SignalSpy()
+    with swapped(killmod.signal, "pidfd_send_signal", spy), \
+            swapped(killmod, "open_process_handle", fake_open_handle):
+        _, out = run_main(["--sig", "term", "--pid", "55",
+                           "--ident", "55", "p", "abc", str(me)])
+        _, short = run_main(["--sig", "term", "--pid", "55",
+                             "--ident", "55", "p"])
+    check("non-numeric start ticks refused",
+          out.get("refused", {}).get("55") == "bad-identity", out)
+    check("truncated tuple refused without crashing",
+          short.get("refused", {}).get("55") == "bad-identity", short)
+    check("no signal for malformed identities", spy.calls == [], spy.calls)
+
+
+def test_comm_with_spaces_bound():
+    print("== kill: a bound comm with spaces still matches ==")
+    me = os.getuid()
+    write_kill_state({"55": ["other", 1111, me]})
+    spy = SignalSpy()
+    phase = {"grace": False}
+
+    def pinned(dfd):
+        return None if phase["grace"] else ("my app", 1111, me, "S")
+
+    with swapped(killmod.signal, "pidfd_send_signal", spy), \
+            swapped(killmod, "open_process_handle", fake_open_handle), \
+            swapped(killmod, "live_identity_fd", pinned), \
+            swapped(killmod, "live_identity", lambda pid: None), \
+            swapped(killmod.time, "sleep", lambda t: phase.update(grace=True)):
+        _, out = run_main(["--sig", "term", "--pid", "55",
+                           "--ident", "55", "my app", "1111", str(me)])
+    check("comm with spaces accepted", out.get("term") == [55], out)
+    check("one signal through the pidfd",
+          spy.calls == [(-1055, killmod.signal.SIGTERM)], spy.calls)
 
 
 # ------------------------------------------------- audit regression tests
@@ -565,7 +650,7 @@ def test_hard_kill_revalidates():
             swapped(killmod, "open_process_handle", fake_open_handle), \
             swapped(killmod, "live_identity_fd", pinned_identity), \
             swapped(killmod.time, "sleep", lambda t: phase.update(grace=True)):
-        _, out = run_main(["--sig", "term", "--pid", "88"])
+        _, out = run_main(ident_argv({"88": ["app", 5, me]}))
     check("recycled survivor refused at hard step",
           out.get("refused", {}).get("88") == "recycled-pid", out)
     check("no SIGKILL sent to the impostor", len(spy.calls) == 1, spy.calls)
@@ -595,7 +680,7 @@ def test_pid_takeover_after_handle():
             swapped(killmod, "open_process_handle", open_h), \
             swapped(killmod, "live_identity_fd", pinned_identity), \
             swapped(killmod.time, "sleep", lambda t: phase.update(grace=True)):
-        _, out = run_main(["--sig", "term", "--pid", "66"])
+        _, out = run_main(ident_argv({"66": ["victim", 7, me]}))
     check("signal stayed on the original pidfd",
           spy.calls == [(fds[0], killmod.signal.SIGTERM)], spy.calls)
     check("takeover refused, not signalled",
@@ -622,7 +707,7 @@ def test_survivor_gets_sigkill():
             swapped(killmod, "open_process_handle", open_h), \
             swapped(killmod, "live_identity_fd", lambda dfd: ("p", 5, me, "S")), \
             swapped(killmod.time, "sleep", lambda t: None):
-        _, out = run_main(["--sig", "term", "--pid", "99"])
+        _, out = run_main(ident_argv({"99": ["p", 5, me]}))
     check("TERM then KILL on the same pidfd",
           spy.calls == [(fds[0], killmod.signal.SIGTERM),
                         (fds[0], killmod.signal.SIGKILL)], spy.calls)
@@ -645,7 +730,7 @@ def test_reaped_then_reused_is_reported():
             swapped(killmod, "live_identity",
                     lambda pid: None if not phase["grace"] else ("impostor", 99, me, "S")), \
             swapped(killmod.time, "sleep", lambda t: phase.update(grace=True)):
-        _, out = run_main(["--sig", "term", "--pid", "66"])
+        _, out = run_main(ident_argv({"66": ["victim", 7, me]}))
     check("reuse reported after grace",
           out.get("refused", {}).get("66") == "recycled-pid", out)
     check("no hard signal after reuse", out.get("killed") == [], out)
@@ -672,7 +757,7 @@ def test_force_kill_single_signal():
     with swapped(killmod.signal, "pidfd_send_signal", spy), \
             swapped(killmod, "open_process_handle", open_h), \
             swapped(killmod.time, "sleep", no_sleep):
-        _, out = run_main(["--sig", "kill", "--pid", "77"])
+        _, out = run_main(ident_argv({"77": ["p", 5, me]}, sig="kill"))
     check("one SIGKILL on the pidfd",
           spy.calls == [(fds[0], killmod.signal.SIGKILL)], spy.calls)
     check("force-kill reported as term", out.get("term") == [77] and out.get("killed") == [], out)
@@ -687,9 +772,7 @@ def test_over_cap_pids_reported():
     ids = {str(1000 + i): ["p", i, me] for i in range(n)}
     write_kill_state(ids)
     spy = SignalSpy()
-    argv = ["--sig", "term"]
-    for i in range(n):
-        argv += ["--pid", str(1000 + i)]
+    argv = ident_argv(ids, pids=[1000 + i for i in range(n)])
     with swapped(killmod.signal, "pidfd_send_signal", spy), \
             swapped(killmod, "open_process_handle", fake_open_handle), \
             swapped(killmod, "live_identity_fd", lambda dfd: None), \
@@ -709,6 +792,8 @@ def main():
         test_snapshot_zombie_and_kernel, test_snapshot_swarm_only_apps,
         test_snapshot_caps, test_check_pid, test_open_process_handle,
         test_send_and_main, test_still_running_zombie,
+        test_bound_identity_beats_state, test_unbound_pid_refused,
+        test_bad_identity_refused, test_comm_with_spaces_bound,
         test_pid_takeover_after_handle, test_survivor_gets_sigkill,
         test_reaped_then_reused_is_reported, test_force_kill_single_signal,
         test_cpu_uses_measured_span,

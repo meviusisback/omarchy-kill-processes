@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 """Process Pulse - signal a process, only after checking it is still the one.
 
-Reads the PIDs from argv (never from a shell), validates every one of them
-against the identity snapshot the panel took earlier (command name, start
-time, owner) and pins that exact process with a pidfd before signalling it.
-A recycled PID is refused, so clicking Kill on "firefox" can never hit
-whatever now owns that number.
+Reads PIDs and their displayed identities from argv (never from a shell),
+validates every one against the identity the panel showed when the user
+confirmed (command name, start time, owner), and pins that exact process
+with a pidfd before signalling it. A refreshed snapshot cannot rebind the
+selection: a recycled PID is refused, so clicking Kill on "firefox" can
+never hit whatever now owns that number.
 
 Sequence: SIGTERM, two seconds of grace, then SIGKILL on whatever survived.
 A pidfd cannot be retargeted: even if the numeric PID is reused later, the
 signal still goes to (or fails safely for) the process that was verified.
 
 Usage:
-  kill.py --sig term  --pid 1234 --pid 1235 ...
-  kill.py --sig kill  --pid 1234
+  kill.py --sig term --pid 1234 --ident 1234 firefox 1111 1000 ...
+  kill.py --sig kill --pid 1234 --ident 1234 firefox 1111 1000
 """
 
 import errno
@@ -178,15 +179,48 @@ def check_pid(pid, snapshot, my_uid, reader=None):
     return (comm, startticks, uid, state), None
 
 
+def identity_map(argv):
+    """Bindings sent by the panel: --ident <pid> <comm> <startticks> <uid>.
+
+    The panel captures these from the snapshot the user actually saw. A short
+    tuple or a non-numeric field is refused, never treated as a flag or a PID.
+    """
+    bound, errors = {}, {}
+    i = 0
+    while i < len(argv):
+        if argv[i] in ("--ident", "-i"):
+            values = argv[i + 1:i + 5]
+            if len(values) != 4:
+                key = str(values[0])[:16] if values else "?"
+                errors[key] = "bad-identity"
+                i += 1 + len(values)
+                continue
+            raw_pid, comm, raw_start, raw_uid = values
+            try:
+                pid = int(str(raw_pid).strip())
+                start = int(str(raw_start).strip())
+                uid = int(str(raw_uid).strip())
+            except (TypeError, ValueError):
+                errors[str(raw_pid)[:16]] = "bad-identity"
+                i += 5
+                continue
+            bound[str(pid)] = [str(comm), start, uid]
+            i += 5
+            continue
+        i += 1
+    return bound, errors
+
+
 class ProcessHandle:
     """An identity-bound process: a pidfd for delivery, a dirfd for checks."""
 
-    __slots__ = ("pid", "pidfd", "dfd")
+    __slots__ = ("pid", "pidfd", "dfd", "expected")
 
-    def __init__(self, pid, pidfd, dfd):
+    def __init__(self, pid, pidfd, dfd, expected=None):
         self.pid = pid
         self.pidfd = pidfd
         self.dfd = dfd
+        self.expected = expected
 
     def close(self):
         for name in ("pidfd", "dfd"):
@@ -233,7 +267,7 @@ def open_process_handle(pid, snapshot, my_uid):
         # check_pid (a zombie is already refused, a harmless R -> S passes).
         if second[:3] != first[:3]:
             return None, "changed"
-        handle = ProcessHandle(pid, pidfd, dfd)
+        handle = ProcessHandle(pid, pidfd, dfd, snapshot.get(str(pid)))
         pidfd, dfd = None, None  # ownership moved into the handle
         return handle, None
     finally:
@@ -293,13 +327,15 @@ def main(argv=None):
         sys.stdout.write(json.dumps({"ok": False, "error": "no-pids"}) + "\n")
         return 2
 
-    state = load_state(state_file())
-    if state is None:
+    # Probe-health gate only: it says nothing about how old the confirmation
+    # is. The identity authority is the tuple bound in the panel at selection.
+    if load_state(state_file()) is None:
         sys.stdout.write(json.dumps({"ok": False, "error": "no-snapshot"}) + "\n")
         return 1
+    bound, ident_errors = identity_map(argv)
 
     my_uid = os.getuid()
-    accepted, refused = [], {}
+    accepted, refused = [], dict(ident_errors)
     for raw in pids[MAX_PIDS:]:
         refused[str(raw)[:16]] = "over-cap"
     for raw in pids[:MAX_PIDS]:
@@ -308,7 +344,12 @@ def main(argv=None):
         except ValueError:
             refused[str(raw)[:16]] = "not-a-pid"
             continue
-        handle, reason = open_process_handle(pid, state["ids"], my_uid)
+        expected = bound.get(str(pid))
+        if expected is None:
+            if str(pid) not in refused:
+                refused[str(pid)] = "identity-unbound"
+            continue
+        handle, reason = open_process_handle(pid, {str(pid): expected}, my_uid)
         if handle is None:
             refused[str(pid)] = reason
         else:
@@ -332,7 +373,9 @@ def main(argv=None):
             """Alive AND still the verified process: dead is dead, and a
             zombie is an unreaped corpse, never a survivor."""
             ident, why = check_pid(
-                handle.pid, state["ids"], my_uid,
+                handle.pid,
+                {str(handle.pid): handle.expected} if handle.expected else {},
+                my_uid,
                 reader=lambda _pid, h=handle: live_identity_fd(h.dfd))
             if ident is not None:
                 return "alive"
