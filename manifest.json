@@ -3,11 +3,11 @@
   "schemaVersion": 1,
   "id": "meviusisback.kill-procs",
   "name": "Process Pulse",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "author": "meviusisback",
   "license": "MIT",
   "repository": "https://github.com/meviusisback/omarchy-kill-processes",
-  "description": "Process manager for the Omarchy bar: processes grouped by application with live CPU and RAM, automatic detection of processes in trouble (busy loops pinned to a core, blocked tasks, zombies, runaway spawn trees) and a one-press TERM/KILL for a whole group. Safe by design: every PID is re-validated against a snapshot (command, start time, owner) before any signal, other users' processes are refused, and a TERM that is ignored escalates to SIGKILL after a grace period.",
+  "description": "Process manager for the Omarchy bar: processes grouped by application with live CPU and RAM, automatic detection of processes in trouble (busy loops pinned to a core, blocked tasks, zombies, runaway spawn trees) and a one-press TERM/KILL for a whole group. Safe by design: every PID is re-validated against a snapshot (command, start time, owner) and pinned with a Linux pidfd before any signal, so PID reuse cannot retarget the kill; other users' processes are refused, and a TERM that is ignored escalates to SIGKILL after a grace period.",
   "kinds": [
     "bar-widget"
   ],

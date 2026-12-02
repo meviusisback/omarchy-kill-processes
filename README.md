@@ -37,8 +37,12 @@ runaway announces itself instead of waiting to be found.
   - `SWARM` — an application spawning a suspicious number of helpers.
 - **Kill that cannot go wrong**:
   - every PID is re-validated against the last snapshot (command + start time
-    + owner) right before **every** signal, including the `SIGKILL` escalation
-    step — a recycled PID is refused (`recycled-pid`);
+    + owner), then pinned with a Linux pidfd before **any** signal; the
+    `SIGKILL` escalation re-checks the same pinned process — a recycled PID is
+    refused (`recycled-pid`);
+  - a pidfd cannot be retargeted: if the numeric PID is reused after checking,
+    the signal still goes only to the process that was verified. Without the
+    pidfd APIs the kill is refused (`pidfd-unavailable`), never sent by number;
   - other users' processes are refused (`not-yours`), so no `sudo`, ever;
   - `TERM` first, **2 s of grace**, then `SIGKILL` on survivors — a process
     that ignores TERM still dies (`killed: [pid]`);
@@ -87,6 +91,8 @@ your own UID before signalling — it just skips the confirmation dialog.
   figures become accurate one interval after opening)
 - `python3` — both helpers are stdlib-only, spawned as argv arrays with
   absolute paths, no shell strings, no network
+- Linux kernel 5.3+ and Python 3.9+ for `pidfd_open` / `pidfd_send_signal`;
+  on older systems signals are refused, not downgraded to numeric PIDs
 - No `sudo`, no daemon, no pip packages
 
 ## Configuration
@@ -106,7 +112,7 @@ Bar widget settings:
 | --- | --- |
 | `Panel.qml` | bar widget + panel (Quickshell) |
 | `probe.py` | reads `/proc` once per tick and diffs against the previous tick → groups, CPU deltas, trouble flags (JSON) |
-| `kill.py` | validates PIDs against the snapshot, sends TERM→KILL |
+| `kill.py` | validates PIDs against the snapshot, pins each one with a pidfd, sends TERM→KILL through that handle |
 | `tests/test_probe.py` | fixture unit tests, no `/proc`, no network |
 
 Both helpers cap their output (60 groups, 12 processes per group, bounded
@@ -119,9 +125,12 @@ Threat model, in short: Process Pulse runs unsandboxed inside `omarchy-shell`
 as your user, like every Omarchy plugin. **Same-user trust** — anything running
 as you could already send signals itself; IPC can only reach what the panel
 could reach. **Names are claims, PIDs are facts** — a row's label can lie (any
-process can rename itself), but the PID signalled is checked against kernel
-start time and owner, so a decoy can only get itself killed, never somebody
-else's process. **State file** — `~/.local/state/omarchy-killprocs/` is created
+process can rename itself), but the signalled process is checked against kernel
+start time and owner and pinned with a pidfd, so a decoy can only get itself
+killed, never somebody else's process. The identity tuple is still probabilistic
+(start time has jiffy granularity and a process can rename itself between the
+snapshot and the check); the pidfd closes the reuse window after verification,
+not an initial identity collision. **State file** — `~/.local/state/omarchy-killprocs/` is created
 `0700` and written atomically; both helpers refuse stale (> 2 min), malformed
 or future-dated snapshots before acting on them. **No network, no shell, no
 secrets.**

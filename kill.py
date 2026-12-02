@@ -165,9 +165,10 @@ def check_pid(pid, snapshot, my_uid, reader=None):
     try:
         if int(exp_start) != startticks:
             return None, "recycled-pid"
+        want_uid = int(exp_uid)
     except (TypeError, ValueError):
-        return None, "recycled-pid"
-    if int(exp_uid) != uid:
+        return None, "bad-snapshot-entry"
+    if want_uid != uid:
         return None, "recycled-pid"
 
     if uid != my_uid:
@@ -335,7 +336,12 @@ def main(argv=None):
                 reader=lambda _pid, h=handle: live_identity_fd(h.dfd))
             if ident is not None:
                 return "alive"
-            return "dead" if why in ("gone", "zombie") else "changed"
+            if why == "gone":
+                # The pinned proc entry vanished, usually because the process
+                # was reaped. Look at the numeric path ONLY to report a reuse;
+                # no signal ever goes through it.
+                return "changed" if live_identity(handle.pid) is not None else "dead"
+            return "dead" if why == "zombie" else "changed"
 
         survivors, lost = [], {}
         for handle in signaled:

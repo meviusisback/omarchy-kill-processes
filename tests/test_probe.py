@@ -529,6 +529,8 @@ def test_check_pid_audit_edges():
         check("two-element list still compared", r == "recycled-pid", r)
         ident, r = killmod.check_pid(55, {"55": ["a b", 1111, uid]}, uid)
         check("whitespace comm matches after normalisation", ident is not None, r)
+        _, r = killmod.check_pid(55, {"55": ["a b", 1111, "abc"]}, uid)
+        check("non-numeric snapshot uid is a bad entry", r == "bad-snapshot-entry", r)
     finally:
         killmod.live_identity = orig
 
@@ -613,6 +615,27 @@ def test_survivor_gets_sigkill():
     check("no refusals", out.get("refused") == {}, out)
 
 
+def test_reaped_then_reused_is_reported():
+    print("== kill: a reaped process whose PID was reused is reported ==")
+    me = os.getuid()
+    write_kill_state({"66": ["victim", 7, me]})
+    spy = SignalSpy()
+    phase = {"grace": False}
+
+    with swapped(killmod.signal, "pidfd_send_signal", spy), \
+            swapped(killmod, "open_process_handle", fake_open_handle), \
+            swapped(killmod, "live_identity_fd",
+                    lambda dfd: ("victim", 7, me, "S") if not phase["grace"] else None), \
+            swapped(killmod, "live_identity",
+                    lambda pid: None if not phase["grace"] else ("impostor", 99, me, "S")), \
+            swapped(killmod.time, "sleep", lambda t: phase.update(grace=True)):
+        _, out = run_main(["--sig", "term", "--pid", "66"])
+    check("reuse reported after grace",
+          out.get("refused", {}).get("66") == "recycled-pid", out)
+    check("no hard signal after reuse", out.get("killed") == [], out)
+    check("only TERM sent", len(spy.calls) == 1, spy.calls)
+
+
 def test_force_kill_single_signal():
     print("== kill: --sig kill is one signal, no grace ==")
     me = os.getuid()
@@ -670,7 +693,7 @@ def main():
         test_snapshot_caps, test_check_pid, test_open_process_handle,
         test_send_and_main, test_still_running_zombie,
         test_pid_takeover_after_handle, test_survivor_gets_sigkill,
-        test_force_kill_single_signal,
+        test_reaped_then_reused_is_reported, test_force_kill_single_signal,
         test_cpu_uses_measured_span,
         test_load_state_hardening, test_check_pid_audit_edges,
         test_hard_kill_revalidates, test_over_cap_pids_reported,
