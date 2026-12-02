@@ -648,6 +648,10 @@ def snapshot(interval, runaway_samples):
             "label": label,
             "rootPid": root["pid"],
             "pids": group["pids"],
+            # The panel binds a confirmation to these identities, so a PID
+            # reused after the row was drawn cannot name a different process.
+            "identities": {str(pid): identities[str(pid)]
+                           for pid in group["pids"] if str(pid) in identities},
             "nproc": len(members),
             "cpu": round(group["cpu"], 1),
             "mem": round(group["rss"] / (1024.0 * 1024.0), 1),

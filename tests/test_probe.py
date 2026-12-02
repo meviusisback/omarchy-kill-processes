@@ -235,6 +235,22 @@ def test_snapshot_grouping():
     check("totals present", d["totals"]["procs"] == 3, d["totals"])
 
 
+def test_snapshot_identity_binding():
+    print("== snapshot: group identities bind every displayed pid ==")
+    with_state_tmp()
+    CG = "0::/user.slice/app.slice/app-org.many-1.scope"
+    procs = [make_proc(500 + i, "many", cgroup=CG, argv=["many"],
+                       depth=1, start=1000 + i) for i in range(14)]
+    d = run_snapshot(procs)
+    g = d["groups"][0]
+    ids = g.get("identities", {})
+    check("identity map covers all group pids", len(ids) == 14, len(ids))
+    check("first row identity bound", ids.get("500") == ["many", 1000, os.getuid()],
+          ids.get("500"))
+    check("row past the 12-row cap is bound",
+          ids.get("513") == ["many", 1013, os.getuid()], ids.get("513"))
+
+
 def test_snapshot_cpu_and_runaway():
     print("== snapshot: cpu delta + runaway ==")
     with_state_tmp()
@@ -688,7 +704,8 @@ def test_over_cap_pids_reported():
 def main():
     tests = [
         test_app_key, test_names, test_parse_stat,
-        test_snapshot_grouping, test_snapshot_cpu_and_runaway,
+        test_snapshot_grouping, test_snapshot_identity_binding,
+        test_snapshot_cpu_and_runaway,
         test_snapshot_zombie_and_kernel, test_snapshot_swarm_only_apps,
         test_snapshot_caps, test_check_pid, test_open_process_handle,
         test_send_and_main, test_still_running_zombie,
