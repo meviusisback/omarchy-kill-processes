@@ -573,6 +573,36 @@ def test_comm_with_spaces_bound():
           spy.calls == [(-1055, killmod.signal.SIGTERM)], spy.calls)
 
 
+def test_mixed_binding_refuses_whole_batch():
+    print("== kill: one unbound PID refuses the whole batch ==")
+    me = os.getuid()
+    write_kill_state({"55": ["p", 1111, me], "56": ["q", 2222, me]})
+    spy = SignalSpy()
+    with swapped(killmod.signal, "pidfd_send_signal", spy), \
+            swapped(killmod, "open_process_handle", fake_open_handle):
+        _, out = run_main(["--sig", "term",
+                           "--pid", "55", "--ident", "55", "p", "1111", str(me),
+                           "--pid", "56", "--ident", "56", "q", "abc", str(me)])
+    check("unbound pid named", out.get("refused", {}).get("56") == "bad-identity", out)
+    check("bound neighbour not signalled", out.get("term") == [], out)
+    check("no partial kill", spy.calls == [], spy.calls)
+
+
+def test_missing_binding_refuses_whole_batch():
+    print("== kill: a missing ident refuses the whole batch ==")
+    me = os.getuid()
+    write_kill_state({"55": ["p", 1111, me], "56": ["q", 2222, me]})
+    spy = SignalSpy()
+    with swapped(killmod.signal, "pidfd_send_signal", spy), \
+            swapped(killmod, "open_process_handle", fake_open_handle):
+        _, out = run_main(["--sig", "term",
+                           "--pid", "55", "--ident", "55", "p", "1111", str(me),
+                           "--pid", "56"])
+    check("missing binding named", out.get("refused", {}).get("56") == "identity-unbound", out)
+    check("bound neighbour not signalled", out.get("term") == [], out)
+    check("no partial kill", spy.calls == [], spy.calls)
+
+
 # ------------------------------------------------- audit regression tests
 def test_cpu_uses_measured_span():
     print("== snapshot: cpu uses the MEASURED span, not the configured interval ==")
@@ -794,6 +824,8 @@ def main():
         test_send_and_main, test_still_running_zombie,
         test_bound_identity_beats_state, test_unbound_pid_refused,
         test_bad_identity_refused, test_comm_with_spaces_bound,
+        test_mixed_binding_refuses_whole_batch,
+        test_missing_binding_refuses_whole_batch,
         test_pid_takeover_after_handle, test_survivor_gets_sigkill,
         test_reaped_then_reused_is_reported, test_force_kill_single_signal,
         test_cpu_uses_measured_span,

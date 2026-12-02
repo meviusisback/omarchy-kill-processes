@@ -333,30 +333,43 @@ def main(argv=None):
         sys.stdout.write(json.dumps({"ok": False, "error": "no-snapshot"}) + "\n")
         return 1
     bound, ident_errors = identity_map(argv)
-
+    soft, hard = SIGNALS[sig]["soft"], SIGNALS[sig]["hard"]
+    grace = GRACE_S if hard != soft else 0
     my_uid = os.getuid()
-    accepted, refused = [], dict(ident_errors)
+    refused = dict(ident_errors)
     for raw in pids[MAX_PIDS:]:
         refused[str(raw)[:16]] = "over-cap"
+
+    parsed = []
     for raw in pids[:MAX_PIDS]:
         try:
             pid = int(str(raw).strip())
         except ValueError:
             refused[str(raw)[:16]] = "not-a-pid"
             continue
-        expected = bound.get(str(pid))
-        if expected is None:
-            if str(pid) not in refused:
-                refused[str(pid)] = "identity-unbound"
-            continue
+        parsed.append(pid)
+        if str(pid) not in bound and str(pid) not in ident_errors:
+            refused[str(pid)] = "identity-unbound"
+
+    # A mixed batch must not partially kill: the dialog promised all of them.
+    if any(why in ("identity-unbound", "bad-identity")
+           for why in refused.values()):
+        payload = {"ok": True, "sig": sig, "soft": soft,
+                   "hard": hard if hard != soft else None,
+                   "term": [], "killed": [], "refused": refused,
+                   "grace": grace}
+        sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
+        return 0
+
+    accepted = []
+    for pid in parsed:
+        expected = bound[str(pid)]
         handle, reason = open_process_handle(pid, {str(pid): expected}, my_uid)
         if handle is None:
             refused[str(pid)] = reason
         else:
             accepted.append(handle)
 
-    soft, hard = SIGNALS[sig]["soft"], SIGNALS[sig]["hard"]
-    grace = GRACE_S if hard != soft else 0
     signaled = []
     for handle in accepted:
         if send(handle, soft):

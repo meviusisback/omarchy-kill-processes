@@ -181,8 +181,10 @@ Panel {
     return out
   }
   function groupForPid(pid) {
-    for (var i = 0; i < root.groups.length; i++) {
-      if (identityFor(root.groups[i], pid)) return root.groups[i]
+    // IPC can only reach what is actually on screen: mode/search filtering
+    // and the 60-group cap are both already applied in visibleGroups.
+    for (var i = 0; i < root.visibleGroups.length; i++) {
+      if (identityFor(root.visibleGroups[i], pid)) return root.visibleGroups[i]
     }
     return null
   }
