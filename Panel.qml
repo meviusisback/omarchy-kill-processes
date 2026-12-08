@@ -295,13 +295,17 @@ Panel {
       return String(root.visibleGroups.length)
     }
     function kill(pid: int, sig: string): string {
+      // The signal is an allowlist, not a hint: a value that is not exactly
+      // "term" or "kill" is refused here, before any identity lookup, and
+      // nothing is signalled. Coercing an unknown value to TERM would turn
+      // unchecked input into a real signal.
+      if (sig !== "term" && sig !== "kill") return "kill-invalid-signal-" + sig
       var g = root.groupForPid(pid)
       if (!g) return "kill-no-identity-pid-" + pid
-      var s = (sig === "kill") ? "kill" : "term"
       root.confirm = { label: "PID " + pid, pids: [pid],
-        idents: bindIds(g, [pid]), n: 1, sig: s }
+        idents: bindIds(g, [pid]), n: 1, sig: sig }
       root.runConfirm()
-      return "kill-" + s + "-pid-" + pid
+      return "kill-" + sig + "-pid-" + pid
     }
   }
 
