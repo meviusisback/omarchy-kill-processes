@@ -89,7 +89,9 @@ The widget also exposes a Quickshell IPC target with `open`, `close`,
 could reach — the kill path uses the identity of a currently displayed group
 and your own UID before signalling — it just skips the confirmation dialog.
 A PID outside the 60 displayed groups has no bound identity and is refused
-(`kill-no-identity-pid-<pid>`) by design; this is fail-closed.
+(`kill-no-identity-pid-<pid>`) by design; this is fail-closed. The signal name
+is an allowlist of exactly `term` and `kill`: anything else is refused
+(`kill-invalid-signal-<value>`) and nothing is signalled.
 
 ## Requirements
 
