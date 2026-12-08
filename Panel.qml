@@ -21,6 +21,10 @@ Panel {
   implicitWidth: Math.max(barBox.implicitWidth, 1)
   implicitHeight: Math.max(barBox.implicitHeight, 1)
 
+  // Popup content sits on the panel's own surface, not on the bar, so it keeps
+  // the theme foreground. The bar glyph is drawn on the bar itself and takes
+  // the bar's contrast-aware colour (root.barForeground, from the shell's Panel
+  // base) instead, so it stays visible on a light bar over a light theme.
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color dim: Commons.Color.muted
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
@@ -312,7 +316,9 @@ Panel {
       id: bugBtn
       text: "\uf188"
       fontSize: Style.font.icon
-      foreground: root.foreground
+      // The bar's contrast-aware foreground, not the theme foreground: on a light
+      // bar those differ, and the theme foreground would be glyph-on-glyph.
+      foreground: root.barForeground
       activeColor: root.urgent
       active: root.problemCount > 0
       onPressed: function (button) {
